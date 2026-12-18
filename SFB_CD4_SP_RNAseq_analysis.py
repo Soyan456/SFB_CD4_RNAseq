@@ -63,6 +63,9 @@ genes_of_interest = ['Cd4', 'Notch1', 'Thy1', 'Tlr4', 'Nod2', 'Gapdh', 'Oaz1', '
 
 mask_goi = df_filtered[gene_col].str.lower().isin([g.lower() for g in genes_of_interest])
 df_filtered = df_filtered[mask_goi].copy()
+if len(df_filtered) != len(genes_of_interest):
+    raise ValueError(f"Expected {len(genes_of_interest)} gene rows, found {len(df_filtered)}: "
+                     f"{sorted(df_filtered[gene_col])}")
 
 p_values = []
 for idx in df_filtered.index:
@@ -79,109 +82,73 @@ df_filtered['significant'] = reject
 # Print results for genes of interest only
 mask = df_filtered[gene_col].str.lower().isin([g.lower() for g in genes_of_interest])
 print("Data analysis complete. Results for genes of interest:")
-print(df_filtered.loc[mask, [gene_col, 'mean_CTRL', 'mean_TET', 'Fold_Change', 'log2FC', 'p_value', 'p_adj', 'significant']])
+print(df_filtered.loc[mask, [gene_col, 'mean_CTRL', 'mean_TET', 'Fold_Change', 'log2FC', 'p_value', 'p_adj', 'significant']].to_string())
 
 # Save full results
 df_filtered.to_excel("thymus_gene_analysis_results.xlsx", index=False)
 print(f"Loaded: {file_path.name}")
 
-# ── PLOTTING ────────────────────────────────────────────────────────────────
+# ── PLOTTING (Figure 1) ─────────────────────────────────────────────────────
+# One small bar graph per gene (each with its own y-axis): bars = group means,
+# error bars = standard deviation, points = individual samples, * = BH-adjusted p < 0.05.
+import matplotlib.ticker as mticker
 
-genes_order = ['Cd4', 'Notch1', 'Thy1', 'Tlr4', 'Nod2', 'Gapdh', 'Oaz1', 'Tbp']
-ctrl_label  = 'Non-specific CD4 SP'
-tet_label   = 'SFB-specific CD4 SP'
-palette = {ctrl_label: '#89ABD9', tet_label: '#DD8452'}
+plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 13,
+                     "axes.spines.top": False, "axes.spines.right": False})
+candidate_genes = ['Cd4', 'Notch1', 'Thy1', 'Tlr4', 'Nod2']
+reference_genes = ['Gapdh', 'Oaz1', 'Tbp']
+groups = [('Control', ctrl_present, '#7F9FC8', None, 'none'),
+          ('SFB-specific', tet_present, '#D9824A', '///', 'black')]
+rng = np.random.default_rng(1)  # fixed seed so the jittered points are reproducible
 
-# Build plot dataframe (ctrl=1 baseline, tet=fold change)
-rows = []
-for gene in genes_order:
-    match = df_filtered[df_filtered[gene_col].str.lower() == gene.lower()]
-    if match.empty:
-        continue
-    row = match.iloc[0]
-    fc  = row['Fold_Change']
-    if pd.isna(fc) or np.isinf(fc):
-        continue
-    rows.append({'gene': gene, 'group': ctrl_label, 'value': 1})
-    rows.append({'gene': gene, 'group': tet_label,  'value': fc})
 
-plot_df = pd.DataFrame(rows)
+def k_format(value, _):
+    return f'{value / 1000:g}k' if value >= 1000 else f'{value:g}'
 
-fig, ax = plt.subplots(figsize=(10, 6))
-x     = np.arange(len(genes_order))
-width = 0.35
 
-# Draw bars
-for group, offset in {ctrl_label: -width/2, tet_label: width/2}.items():
-    group_df = plot_df[plot_df['group'] == group]
-    values = [
-        group_df.loc[group_df['gene'] == g, 'value'].values[0]
-        if not group_df[group_df['gene'] == g].empty else np.nan
-        for g in genes_order
-    ]
-    ax.bar(x + offset, values, width, label=group, color=palette[group], alpha=0.85, zorder=2)
+def draw_gene(ax, gene):
+    row = df_filtered[df_filtered[gene_col].str.lower() == gene.lower()].iloc[0]
+    tops = []
+    for i, (label, cols, color, hatch, edge) in enumerate(groups):
+        values = row[cols].astype(float).values
+        mean, sd = values.mean(), values.std(ddof=1)
+        ax.bar(i, mean, width=0.62, color=color, hatch=hatch, edgecolor=edge, linewidth=0.6, zorder=1)
+        ax.errorbar(i, mean, yerr=sd, color='black', lw=1.0, capsize=3.5, capthick=1.0, zorder=3)
+        ax.scatter(i + rng.uniform(-0.13, 0.13, len(values)), values, s=18, color='black',
+                   alpha=0.8, linewidths=0, zorder=4)
+        tops += [values.max(), mean + sd]
+    top = max(tops)
+    if row['significant']:
+        y = top * 1.08
+        ax.plot([0, 0, 1, 1], [y * 0.98, y, y, y * 0.98], color='black', lw=1.0)
+        ax.text(0.5, y, '*', ha='center', va='bottom', fontsize=16)
+        ax.set_ylim(0, top * 1.30)
+    else:
+        ax.set_ylim(0, top * 1.10)
+    ax.set_xticks([0, 1])
+    ax.set_xticklabels([g[0] for g in groups], rotation=35, ha='right', rotation_mode='anchor', fontsize=12)
+    ax.set_xlim(-0.6, 1.6)
+    ax.set_title(gene, fontstyle='italic', fontsize=14)  # mouse gene symbol, e.g. Cd4 (not cd4)
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(k_format))
+    ax.yaxis.set_major_locator(mticker.MaxNLocator(4))
+    ax.tick_params(labelsize=12)
 
-# Individual points — remove clip to preserve real outliers
-for i, gene in enumerate(genes_order):
-    match = df_filtered[df_filtered[gene_col].str.lower() == gene.lower()]
-    if match.empty:
-        continue
-    row = match.iloc[0]
-    if pd.isna(row['Fold_Change']) or np.isinf(row['Fold_Change']):
-        continue
-    ctrl_normed = row[ctrl_present].astype(float).values / row['mean_CTRL']
-    ax.scatter(
-        np.full(len(ctrl_normed), i - width/2) + np.random.uniform(-0.05, 0.05, len(ctrl_normed)),
-        ctrl_normed, color='black', s=20, zorder=3, alpha=0.7
-    )
-    tet_normed = row[tet_present].astype(float).values / row['mean_CTRL']
-    ax.scatter(
-        np.full(len(tet_normed), i + width/2) + np.random.uniform(-0.05, 0.05, len(tet_normed)),
-        tet_normed, color='black', s=20, zorder=3, alpha=0.7
-    )
 
-# Build sig_genes dictionary
-sig_genes = {}
-for i, gene in enumerate(genes_order):
-    match = df_filtered[df_filtered[gene_col].str.lower() == gene.lower()]
-    if not match.empty and match.iloc[0]['significant']:
-        sig_genes[gene] = (i, match.iloc[0])
-
-# Dynamic bracket height per gene
-for gene, (i, row) in sig_genes.items():
-    p_adj = row['p_adj']
-    stars = '***' if p_adj < 0.001 else '**' if p_adj < 0.01 else '*'
-    ctrl_x  = x[i] - width/2
-    tet_x   = x[i] + width/2
-    bracket_y = max(1, row['Fold_Change']) + 0.15
-    ax.plot([ctrl_x, tet_x], [bracket_y, bracket_y], color='black', linewidth=1.2)
-    ax.plot([ctrl_x, ctrl_x], [bracket_y - 0.03, bracket_y], color='black', linewidth=1.2)
-    ax.plot([tet_x,  tet_x],  [bracket_y - 0.03, bracket_y], color='black', linewidth=1.2)
-    ax.text(
-        (ctrl_x + tet_x) / 2, bracket_y + 0.02, stars,
-        ha='center', va='bottom', fontsize=20, fontweight='bold', color='black'
-    )
-
-# Ensure asterisks aren't clipped
-ax.set_ylim(bottom=0, top=max(ax.get_ylim()[1], 1.6))
-
-# Axis labels — italicised via \mathit for full symbol including numbers
-italic_labels = [rf'$\mathit{{{g[0].lower() + g[1:]}}}$' for g in genes_order]
-ax.set_xticks(x)
-ax.set_xticklabels(italic_labels, fontsize=14)
-ax.set_xlabel('Gene', fontsize=16)
-ax.set_ylabel('Fold Change vs Control', fontsize=16)
-ax.set_title('Thymic gene expression: SFB-specific vs Non-specific CD4 SP T Cells', fontsize=14)
-ax.spines['top'].set_visible(False)
-ax.spines['right'].set_visible(False)
-ax.spines['left'].set_visible(True)
-ax.spines['bottom'].set_visible(True)
-ax.yaxis.set_ticks_position('left')
-ax.xaxis.set_ticks_position('bottom')
-ax.grid(False)
-ax.legend(fontsize=11, loc='upper left', frameon=False)
-
-plt.tight_layout()
+fig = plt.figure(figsize=(10, 7.6))
+grid = fig.add_gridspec(2, 5, hspace=0.9, wspace=0.65)
+axes_a = [fig.add_subplot(grid[0, i]) for i in range(len(candidate_genes))]
+axes_b = [fig.add_subplot(grid[1, i]) for i in range(len(reference_genes))]
+for ax, gene in zip(axes_a, candidate_genes):
+    draw_gene(ax, gene)
+for ax, gene in zip(axes_b, reference_genes):
+    draw_gene(ax, gene)
+for axes, letter, heading in ((axes_a, 'A', 'Candidate genes'), (axes_b, 'B', 'Housekeeping (reference) genes')):
+    axes[0].set_ylabel('Normalized counts', fontsize=14)
+    pos = axes[0].get_position()
+    fig.text(pos.x0 - 0.075, pos.y1 + 0.03, letter, fontsize=15, fontweight='bold')
+    fig.text(pos.x0 - 0.005, pos.y1 + 0.06, heading, fontsize=14)
+# No title inside the image: the caption carries the figure title.
 fig_path = script_dir / 'thymus_gene_plot.png'
-fig.savefig(fig_path, dpi=300)
+fig.savefig(fig_path, dpi=300, bbox_inches='tight')
+plt.close(fig)
 print(f"Saved plot to: {fig_path}")
